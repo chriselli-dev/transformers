@@ -17,10 +17,10 @@ import unittest
 
 import torch
 import torch.distributed as dist
+from parameterized import parameterized
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor
 
-from transformers import AutoModelForCausalLM, DynamicCache, LlamaConfig, LlamaForCausalLM, MistralConfig
+from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM, MistralConfig
 from transformers.distributed import DistributedConfig
 from transformers.distributed.sequence_parallel import ALL_SP_STYLES, SplitSequenceParallel, UlyssesAttention
 from transformers.masking_utils import create_sliding_window_causal_mask
@@ -29,7 +29,8 @@ from transformers.models.mistral.modeling_mistral import MistralAttention, Mistr
 from transformers.testing_utils import is_sequence_parallel_test
 from transformers.utils import is_torch_greater_or_equal
 
-from ..distributed_testing_utils import _deterministic_init_model_dir, _distributed_tmpdir, run_distributed
+from ..distributed_testing_utils import run_distributed
+from ..test_sequence_parallel_mixin import _test_sp_backward_impl, _test_sp_forward_impl
 
 
 def _mesh(size=2, rank=0):
@@ -182,178 +183,9 @@ class TestModelSequenceParallel(unittest.TestCase):
             )
 
 
-# =============================================================================
-# A model sharded with sequence parallelism, against the same weights on full sequences
-# =============================================================================
-
-SP_RTOL = 1e-5
-SP_ATOL = 1e-5
-
-
-def _tiny_batch(config, batch_size, seq_len, packed=False, seed=0):
-    """A batch every rank builds alike, with `batch_size` rows for each data parallel rank."""
-    generator = torch.Generator().manual_seed(seed)
-    input_ids = torch.randint(0, config.vocab_size, (batch_size, seq_len), generator=generator)
-    if not packed:
-        return input_ids, None
-    # two documents back to back, which `position_ids` has to describe for the whole sequence
-    first = seq_len // 2
-    position_ids = torch.cat([torch.arange(first), torch.arange(seq_len - first)]).expand(batch_size, -1)
-    return input_ids, position_ids
-
-
-def _local(tensor):
-    """The full value of a tensor FSDP2 holds as a `DTensor`, or `tensor` itself."""
-    return tensor.full_tensor() if hasattr(tensor, "full_tensor") else tensor
-
-
-def _data_parallel_rank_and_group(model, distributed_config):
-    """
-    Which rows of the batch this rank holds, and the group whose FSDP2 gradient contributions add up to the batch.
-
-    The sp ranks of an sp group hold the same rows: they are part of the averaging group but not of the row split.
-    """
-    mesh_manager = model._mesh_manager
-    fsdp_size, dp_replicate_size = distributed_config.fsdp_size, distributed_config.dp_replicate_size
-    dp_rank = 0
-    if dp_replicate_size > 1:
-        dp_rank = mesh_manager.get_mesh("dp_replicate").get_local_rank() * fsdp_size
-    if fsdp_size > 1:
-        dp_rank += mesh_manager.get_mesh("fsdp").get_local_rank()
-
-    if distributed_config.dp_size == 1:
-        return dp_rank, [], 1
-    dims = ("dp_replicate", "fsdp_sp") if dp_replicate_size > 1 else "fsdp_sp"
-    mesh = mesh_manager.get_mesh(dims)
-    return dp_rank, [mesh.get_group(dim) for dim in mesh.mesh_dim_names], distributed_config.dp_size
-
-
-def _average_over_group(tensor, groups, group_size):
-    """Undo FSDP2's gradient averaging so the value covers the whole batch."""
-    for group in groups:
-        dist.all_reduce(tensor, group=group)
-    return tensor / group_size
-
-
-def _compare_with_unsharded(init_dir, batch, distributed_config, keep=None):
-    """
-    Run the full `batch` through an unsharded model and through the same weights sharded with sequence parallelism,
-    then compare the loss, the logits and every gradient.
-
-    `keep` is the 2D `attention_mask` of the unsharded batch: the logits of its padded positions are not part of what
-    the model is trained on.
-    """
-    tokens = batch["input_ids"] if batch.get("input_ids") is not None else batch["inputs_embeds"]
-
-    reference = AutoModelForCausalLM.from_pretrained(init_dir)
-    reference_output = reference(**batch)
-    reference_output.loss.backward()
-    reference_grads = {
-        name: param.grad.clone() for name, param in reference.named_parameters() if param.grad is not None
-    }
-    reference_loss, reference_logits = reference_output.loss.detach(), reference_output.logits.detach()
-    del reference
-
-    model = AutoModelForCausalLM.from_pretrained(init_dir, distributed_config=distributed_config)
-    rows_per_rank = tokens.shape[0] // (distributed_config.fsdp_size * distributed_config.dp_replicate_size)
-    dp_rank, groups, group_size = _data_parallel_rank_and_group(model, distributed_config)
-    rows = slice(dp_rank * rows_per_rank, (dp_rank + 1) * rows_per_rank)
-    # every entry is a full-sequence tensor on its first, batch dimension, apart from the flags
-    local_batch = {name: value[rows] if isinstance(value, torch.Tensor) else value for name, value in batch.items()}
-
-    output = model(**local_batch)
-    output.loss.backward()
-
-    # every rank computed the loss of the full sequences, and its own slice of the logits of the padded sequence: the
-    # padding at the end of the last rank's slice has no counterpart in the unsharded run
-    sp_rank = model._mesh_manager.get_mesh("sp").get_local_rank()
-    local_seq = output.logits.shape[1]
-    start = sp_rank * local_seq
-    # the real positions of this rank's slice, which can be none of them when the padding fills it
-    real = max(0, min(local_seq, reference_logits.shape[1] - start))
-    expected_logits = reference_logits[rows][:, start : start + real]
-    logits = _local(output.logits)[:, :real]
-    if keep is not None:
-        keep = (keep[:, start : start + real] == 1)[..., None]
-        expected_logits, logits = expected_logits * keep, logits * keep
-    torch.testing.assert_close(logits, expected_logits, rtol=SP_RTOL, atol=SP_ATOL, msg="Logits mismatch")
-
-    loss = _average_over_group(output.loss.detach(), groups, group_size)
-    torch.testing.assert_close(loss, reference_loss, rtol=SP_RTOL, atol=SP_ATOL, msg="Loss mismatch")
-
-    for name, param in model.named_parameters():
-        grad = None if param.grad is None else _local(param.grad).float()
-        expected = reference_grads.get(name)
-        if grad is None or expected is None:
-            assert grad is None and expected is None, f"Only one of the two runs has a gradient for {name}"
-            continue
-        grad = _average_over_group(grad, groups, group_size)
-        torch.testing.assert_close(grad, expected, rtol=SP_RTOL, atol=SP_ATOL, msg=f"Gradient mismatch for {name}")
-
-
-def _test_matches_unsharded_with_tp(rank, tp_size, sp_size, fsdp_size, packed):
-    """The tp ranks hold the same batch and the same sp slice, and split the heads before sp splits them again."""
-    # 4 attention heads and 4 key/value heads, both divisible by `tp_size * sp_size` = 4
-    config = _config(num_key_value_heads=4)
-    batch_size, seq_len = 2, 8
-    with _deterministic_init_model_dir(rank, config, torch.float32) as init_dir:
-        input_ids, position_ids = _tiny_batch(config, batch_size * fsdp_size, seq_len, packed)
-        distributed_config = DistributedConfig(tp_size=tp_size, sp_size=sp_size, fsdp_size=fsdp_size)
-        batch = {"input_ids": input_ids, "labels": input_ids.clone(), "use_cache": False}
-        if position_ids is not None:
-            batch["position_ids"] = position_ids
-        _compare_with_unsharded(init_dir, batch, distributed_config)
-        dist.barrier()
-
-
-def _test_tp_and_sp_compose(rank, tp_size, sp_size):
-    """The tp plan shards the projections of an attention layer, the sp plan registers its attention call."""
-    config = _config(num_key_value_heads=4)
-    with _deterministic_init_model_dir(rank, config, torch.float32) as init_dir:
-        distributed_config = DistributedConfig(tp_size=tp_size, sp_size=sp_size)
-        model = AutoModelForCausalLM.from_pretrained(init_dir, distributed_config=distributed_config)
-        attention = model.model.layers[0].self_attn
-        # tensor parallelism sharded the projections of the very module whose forward sequence parallelism wrapped
-        assert isinstance(attention.q_proj.weight, DTensor), type(attention.q_proj.weight)
-        assert hasattr(attention.forward, "__wrapped__"), "the attention style was not installed"
-
-        # and one forward goes through both: the logits of this rank's slice match the unsharded run
-        input_ids, _ = _tiny_batch(config, 2, 8)
-        with torch.no_grad():
-            logits = model(input_ids=input_ids).logits
-        reference = AutoModelForCausalLM.from_pretrained(init_dir)
-        with torch.no_grad():
-            expected = reference(input_ids=input_ids).logits
-        sp_rank = model._mesh_manager.get_mesh("sp").get_local_rank()
-        torch.testing.assert_close(logits, expected.chunk(sp_size, dim=1)[sp_rank], rtol=SP_RTOL, atol=SP_ATOL)
-        dist.barrier()
-
-
-def _test_save_pretrained(rank, sp_size, tp_size=1):
-    """Weights saved from a sequence parallel model reload without a distributed config, unchanged."""
-    config = _config(num_key_value_heads=4 if tp_size > 1 else 2)
-    with _deterministic_init_model_dir(rank, config, torch.float32) as init_dir:
-        reference = AutoModelForCausalLM.from_pretrained(init_dir)
-        expected = {name: value.clone() for name, value in reference.state_dict().items()}
-        del reference
-
-        distributed_config = DistributedConfig(sp_size=sp_size, tp_size=tp_size)
-        model = AutoModelForCausalLM.from_pretrained(init_dir, distributed_config=distributed_config)
-        with _distributed_tmpdir(rank) as save_dir:
-            model.save_pretrained(save_dir, is_main_process=(rank == 0))
-            dist.barrier()
-            reloaded = AutoModelForCausalLM.from_pretrained(save_dir)
-            # rank 0 removes `save_dir` when it leaves this block
-            dist.barrier()
-
-        for name, value in reloaded.state_dict().items():
-            torch.testing.assert_close(value, expected[name], rtol=0, atol=0, msg=f"Weight mismatch for {name}")
-        dist.barrier()
-
-
 @is_sequence_parallel_test
-class TestSequenceParallelModel(unittest.TestCase):
-    """A model sharded with sequence parallelism reproduces the same run on the full sequences."""
+class TestSequenceParallelWithTensorParallelism(unittest.TestCase):
+    """A model sharded with tensor and sequence parallelism reproduces the same run on the full sequences."""
 
     def setUp(self):
         if torch._C._get_accelerator().type == "mps":
@@ -361,13 +193,16 @@ class TestSequenceParallelModel(unittest.TestCase):
         if not is_torch_greater_or_equal("2.9"):
             self.skipTest("Sequence parallelism requires torch>=2.9")
 
-    def test_matches_unsharded_with_tensor_parallelism(self):
-        for packed in (False, True):
-            with self.subTest(packed=packed):
-                run_distributed(world_size=4, backend="gloo")(_test_matches_unsharded_with_tp)(2, 2, 1, packed)
+    @parameterized.expand(["unpacked", "packed", "padded"])
+    def test_forward(self, case):
+        config = _config(num_key_value_heads=4)
+        run_distributed(world_size=4, backend="gloo")(_test_sp_forward_impl)(
+            config, LlamaForCausalLM, 1e-5, 1e-5, case, tp_size=2
+        )
 
-    def test_tensor_parallelism_and_sequence_parallelism_compose(self):
-        run_distributed(world_size=4, backend="gloo")(_test_tp_and_sp_compose)(2, 2)
-
-    def test_save_pretrained_with_tensor_parallelism(self):
-        run_distributed(world_size=4, backend="gloo")(_test_save_pretrained)(2, 2)
+    @parameterized.expand(["unpacked", "packed", "padded"])
+    def test_backward(self, case):
+        config = _config(num_key_value_heads=4)
+        run_distributed(world_size=4, backend="gloo")(_test_sp_backward_impl)(
+            config, LlamaForCausalLM, 1e-5, 1e-5, case, tp_size=2
+        )

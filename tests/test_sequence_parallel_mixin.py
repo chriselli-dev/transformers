@@ -77,11 +77,13 @@ def _make_batch(vocab_size: int, case: str):
     return inputs, labels
 
 
-def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
+def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case, tp_size=1):
     """Concatenating every rank's logit slice (trimmed of any SP padding) matches the unsharded logits."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        sp_size = dist.get_world_size()
-        model_sp = model_class.from_pretrained(model_dir, distributed_config=DistributedConfig(sp_size=sp_size))
+        sp_size = dist.get_world_size() // tp_size
+        model_sp = model_class.from_pretrained(
+            model_dir, distributed_config=DistributedConfig(sp_size=sp_size, tp_size=tp_size)
+        )
         model_ref = model_class.from_pretrained(model_dir)
         sp_mesh = model_sp._mesh_manager.get_mesh("sp")
         inputs, _ = _make_batch(config.get_text_config().vocab_size, case)
@@ -103,11 +105,12 @@ def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
         dist.barrier()
 
 
-def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case):
+def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case, tp_size=1):
     """Every rank reports the loss of the whole sequences, and the gradients averaged over the sp ranks match."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
+        sp_size = dist.get_world_size() // tp_size
         model_sp = model_class.from_pretrained(
-            model_dir, distributed_config=DistributedConfig(sp_size=dist.get_world_size())
+            model_dir, distributed_config=DistributedConfig(sp_size=sp_size, tp_size=tp_size)
         )
         model_ref = model_class.from_pretrained(model_dir)
         inputs, labels = _make_batch(config.get_text_config().vocab_size, case)
