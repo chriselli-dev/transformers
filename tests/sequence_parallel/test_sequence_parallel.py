@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import types
 import unittest
 
@@ -184,8 +185,8 @@ class TestModelSequenceParallel(unittest.TestCase):
 
 
 @is_sequence_parallel_test
-class TestSequenceParallelWithTensorParallelism(unittest.TestCase):
-    """A model sharded with tensor and sequence parallelism reproduces the same run on the full sequences."""
+class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
+    """Sequence parallelism composed with TP, FSDP, and HSDP reproduces the unsharded run."""
 
     def setUp(self):
         if torch._C._get_accelerator().type == "mps":
@@ -193,16 +194,34 @@ class TestSequenceParallelWithTensorParallelism(unittest.TestCase):
         if not is_torch_greater_or_equal("2.9"):
             self.skipTest("Sequence parallelism requires torch>=2.9")
 
-    @parameterized.expand(["unpacked", "packed", "padded"])
-    def test_forward(self, case):
+    def _run_parallel_test(self, test_impl, case, parallel_kwargs):
         config = _config(num_key_value_heads=4)
-        run_distributed(world_size=4, backend="gloo")(_test_sp_forward_impl)(
-            config, LlamaForCausalLM, 1e-5, 1e-5, case, tp_size=2
+        distributed_config = DistributedConfig(**parallel_kwargs)
+        world_size = math.prod(parallel_kwargs.values())
+        run_distributed(world_size=world_size, backend="gloo")(test_impl)(
+            config, LlamaForCausalLM, 1e-5, 1e-5, case, distributed_config=distributed_config
         )
 
-    @parameterized.expand(["unpacked", "packed", "padded"])
-    def test_backward(self, case):
-        config = _config(num_key_value_heads=4)
-        run_distributed(world_size=4, backend="gloo")(_test_sp_backward_impl)(
-            config, LlamaForCausalLM, 1e-5, 1e-5, case, tp_size=2
-        )
+    @parameterized.expand(
+        [
+            ("tp_sp_unpacked", "unpacked", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_packed", "packed", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_padded", "padded", {"tp_size": 2, "sp_size": 2}),
+            ("fsdp_tp_sp", "packed", {"fsdp_size": 2, "tp_size": 2, "sp_size": 2}),
+            ("hsdp_tp_sp", "packed", {"dp_replicate_size": 2, "tp_size": 2, "sp_size": 2}),
+        ]
+    )
+    def test_forward(self, _, case, parallel_kwargs):
+        self._run_parallel_test(_test_sp_forward_impl, case, parallel_kwargs)
+
+    @parameterized.expand(
+        [
+            ("tp_sp_unpacked", "unpacked", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_packed", "packed", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_padded", "padded", {"tp_size": 2, "sp_size": 2}),
+            ("fsdp_tp_sp", "packed", {"fsdp_size": 2, "tp_size": 2, "sp_size": 2}),
+            ("hsdp_tp_sp", "packed", {"dp_replicate_size": 2, "tp_size": 2, "sp_size": 2}),
+        ]
+    )
+    def test_backward(self, _, case, parallel_kwargs):
+        self._run_parallel_test(_test_sp_backward_impl, case, parallel_kwargs)
